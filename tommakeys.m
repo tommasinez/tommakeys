@@ -18,7 +18,7 @@
 #import <dlfcn.h>
 #import <mach-o/dyld.h>
 
-#define VERSION "1.2.0"
+#define VERSION "1.2.1"
 
 typedef CFTypeRef IOAVServiceRef;
 extern IOAVServiceRef IOAVServiceCreateWithService(CFAllocatorRef, io_service_t);
@@ -67,15 +67,19 @@ static BOOL vcp_get(IOAVServiceRef av, uint8_t vcp, int *cur, int *max) {
   return NO;
 }
 
-// The monitor sometimes drops a write, so read the value back and retry.
-static BOOL vcp_set(IOAVServiceRef av, uint8_t vcp, int value) {
+static BOOL vcp_write(IOAVServiceRef av, uint8_t vcp, int value) {
   uint8_t hi = value >> 8, lo = value & 0xFF;
   uint8_t w[6] = {0x84, 0x03, vcp, hi, lo, 0x6E ^ 0x51 ^ 0x84 ^ 0x03 ^ vcp ^ hi ^ lo};
+  BOOL ok = IOAVServiceWriteI2C(av, 0x37, 0x51, w, sizeof w) == 0;
+  usleep(50000);  // the monitor needs a pause between commands
+  return ok;
+}
+
+// The monitor sometimes drops a write, so read the value back and retry.
+static BOOL vcp_set(IOAVServiceRef av, uint8_t vcp, int value) {
   for (int t = 0; t < 4; t++) {
     int cur, max;
-    IOReturn r = IOAVServiceWriteI2C(av, 0x37, 0x51, w, sizeof w);
-    usleep(60000);
-    if (r == 0 && vcp_get(av, vcp, &cur, &max) && cur == value) return YES;
+    if (vcp_write(av, vcp, value) && vcp_get(av, vcp, &cur, &max) && cur == value) return YES;
   }
   return NO;
 }
@@ -115,11 +119,18 @@ static void show_indicator(long long image, int value, int max) {
       filledChiclets:filled totalChiclets:SEGMENTS locked:NO];
 }
 
-// ---- Worker: key presses add up here while the slow DDC transfer is running ----
+// ---- Worker: one job per key press, in order, so holding a key passes every step ----
+//
+// Reading back after each write is slower than the key repeat. While keys keep coming
+// the levels are therefore cached and only written; settle() checks them at the end.
+
+enum { SETTLE_MS = 700 };
+typedef struct { uint8_t vcp; BOOL known, dirty; int value, max; } Level;
 
 static dispatch_queue_t worker;
-static NSLock *lock;
-static int pending_volume, pending_brightness, pending_mute;
+static IOAVServiceRef monitor;
+static Level brightness = {.vcp = VCP_BRIGHTNESS}, volume = {.vcp = VCP_VOLUME}, mute = {.vcp = VCP_MUTE};
+static unsigned long presses;
 
 // Moves a value by delta quarters. Whole steps land on segment boundaries, so a value
 // set elsewhere (e.g. 50 -> 56 -> 62) lines up with the 16 segments.
@@ -132,44 +143,61 @@ static int moved(int cur, int max, int delta) {
   return delta ? (q * max + QUARTERS / 2) / QUARTERS : cur;
 }
 
-// Changes a value by delta quarters, showing the target right away because the write is slow.
-static void change(IOAVServiceRef av, uint8_t vcp, int delta, long long image) {
-  int cur, max;
-  if (!vcp_get(av, vcp, &cur, &max)) { NSLog(@"no DDC/CI answer for 0x%02X", vcp); return; }
-  int v = moved(cur, max, delta);
-  show_indicator(image, v, max);
-  if (v != cur && !vcp_set(av, vcp, v)) NSLog(@"DDC/CI write failed for 0x%02X", vcp);
+static BOOL load_level(Level *l) {
+  if (!monitor) monitor = copy_monitor();
+  if (!monitor) { NSLog(@"no external monitor"); return NO; }
+  if (!l->known) l->known = vcp_get(monitor, l->vcp, &l->value, &l->max);
+  if (!l->known) NSLog(@"no DDC/CI answer for 0x%02X", l->vcp);
+  return l->known;
 }
 
-static void drain(void) {
-  [lock lock];
-  int vol = pending_volume, bri = pending_brightness, toggle = pending_mute % 2;
-  pending_volume = pending_brightness = pending_mute = 0;
-  [lock unlock];
-  if (!vol && !bri && !toggle) return;
+static void write_level(Level *l, int value) {
+  if (value == l->value) return;
+  l->value = value;
+  l->dirty = YES;
+  vcp_write(monitor, l->vcp, value);
+}
 
-  IOAVServiceRef av = copy_monitor();
-  if (!av) { NSLog(@"no external monitor"); return; }
-  if (bri) change(av, VCP_BRIGHTNESS, bri, IMAGE_BRIGHTNESS);
-  if (vol || toggle) {
-    int mute = UNMUTED, max, want;
-    BOOL known = vcp_get(av, VCP_MUTE, &mute, &max);
-    if (toggle) want = mute == MUTED ? UNMUTED : MUTED;
-    else want = vol > 0 ? UNMUTED : mute;
-    long long image = want == MUTED ? IMAGE_MUTED : IMAGE_VOLUME;
-    // With no volume change this only shows the current level.
-    change(av, VCP_VOLUME, vol, image);
-    if (!known) NSLog(@"no DDC/CI answer for 0x%02X", VCP_MUTE);
-    else if (want != mute && !vcp_set(av, VCP_MUTE, want)) NSLog(@"DDC/CI write failed for 0x%02X", VCP_MUTE);
+// Once the keys are released, make sure the monitor kept the last values.
+static void settle(void) {
+  Level *all[] = {&brightness, &volume, &mute};
+  for (int i = 0; i < 3; i++) {
+    Level *l = all[i];
+    int cur, max;
+    if (l->dirty && !(vcp_get(monitor, l->vcp, &cur, &max) && cur == l->value) && !vcp_set(monitor, l->vcp, l->value))
+      NSLog(@"DDC/CI write failed for 0x%02X", l->vcp);
+    l->known = l->dirty = NO;
   }
-  CFRelease(av);
+  if (monitor) CFRelease(monitor);
+  monitor = NULL;
 }
 
-static void enqueue(int *counter, int amount) {
-  [lock lock];
-  *counter += amount;
-  [lock unlock];
-  dispatch_async(worker, ^{ @autoreleasepool { drain(); } });
+static void press_key(int key, int step) {
+  if (key == KEY_BRI_UP || key == KEY_BRI_DOWN) {
+    if (!load_level(&brightness)) return;
+    int v = moved(brightness.value, brightness.max, key == KEY_BRI_UP ? step : -step);
+    show_indicator(IMAGE_BRIGHTNESS, v, brightness.max);
+    write_level(&brightness, v);
+    return;
+  }
+  if (!load_level(&volume) || !load_level(&mute)) return;
+  int v = volume.value, m = mute.value;
+  if (key == KEY_MUTE) m = m == MUTED ? UNMUTED : MUTED;
+  else v = moved(v, volume.max, key == KEY_VOL_UP ? step : -step);
+  if (key == KEY_VOL_UP) m = UNMUTED;
+  show_indicator(m == MUTED ? IMAGE_MUTED : IMAGE_VOLUME, v, volume.max);
+  write_level(&volume, v);
+  write_level(&mute, m);
+}
+
+static void enqueue(int key, int step) {
+  dispatch_async(worker, ^{ @autoreleasepool {
+    press_key(key, step);
+    unsigned long mine = ++presses;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, SETTLE_MS * NSEC_PER_MSEC), worker, ^{
+      @autoreleasepool { if (mine == presses) settle(); }
+    });
+  } });
 }
 
 // ---- Routing ----
@@ -217,12 +245,11 @@ static BOOL handle_key(int key, BOOL down, BOOL repeat, BOOL fine) {
   switch (key) {
     case KEY_VOL_UP: case KEY_VOL_DOWN: case KEY_MUTE:
       if (!sound_goes_to_monitor()) return NO;
-      if (down && key == KEY_MUTE) { if (!repeat) enqueue(&pending_mute, 1); }
-      else if (down) enqueue(&pending_volume, key == KEY_VOL_UP ? step : -step);
+      if (down && !(key == KEY_MUTE && repeat)) enqueue(key, step);
       return YES;
     case KEY_BRI_UP: case KEY_BRI_DOWN:
       if (!pointer_on_external_display()) return NO;
-      if (down) enqueue(&pending_brightness, key == KEY_BRI_UP ? step : -step);
+      if (down) enqueue(key, step);
       return YES;
   }
   return NO;
@@ -284,6 +311,7 @@ static int selftest(void) {
     const char *name = keys[i].name;
     BOOL taken = press(keys[i].key);
     dispatch_sync(worker, ^{
+      settle();
       IOAVServiceRef av = copy_monitor();
       int v = -1, m = -1, b = -1, mx;
       if (av) { vcp_get(av, VCP_VOLUME, &v, &mx); vcp_get(av, VCP_MUTE, &m, &mx); vcp_get(av, VCP_BRIGHTNESS, &b, &mx); CFRelease(av); }
@@ -322,7 +350,6 @@ static void wait_for_permission(char **argv) {
 
 int main(int argc, char **argv) {
   @autoreleasepool {
-    lock = [NSLock new];
     worker = dispatch_queue_create("tommakeys.ddc", DISPATCH_QUEUE_SERIAL);
     if (argc == 2 && !strcmp(argv[1], "--selftest")) return selftest();
     if (argc == 2 && !strcmp(argv[1], "--version")) { printf("tommakeys %s\n", VERSION); return 0; }
