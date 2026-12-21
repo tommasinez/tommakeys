@@ -14,8 +14,9 @@
 #import <ApplicationServices/ApplicationServices.h>
 #import <CoreAudio/CoreAudio.h>
 #import <IOKit/IOKitLib.h>
+#import <dlfcn.h>
 
-#define VERSION "1.0.1"
+#define VERSION "1.1.0"
 
 typedef CFTypeRef IOAVServiceRef;
 extern IOAVServiceRef IOAVServiceCreateWithService(CFAllocatorRef, io_service_t);
@@ -76,36 +77,76 @@ static BOOL vcp_set(IOAVServiceRef av, uint8_t vcp, int value) {
   return NO;
 }
 
+// ---- macOS on-screen indicator (private OSD.framework, drawn by the system) ----
+
+enum { IMAGE_BRIGHTNESS = 1, IMAGE_VOLUME = 3, IMAGE_MUTED = 4, SEGMENTS = 16 };
+
+@protocol OSDManaging
++ (id)sharedManager;
+- (void)showImage:(long long)image onDisplayID:(CGDirectDisplayID)display priority:(unsigned)priority
+    msecUntilFade:(unsigned)msec filledChiclets:(unsigned)filled totalChiclets:(unsigned)total locked:(BOOL)locked;
+@end
+
+static CGDirectDisplayID external_display(void) {
+  CGDirectDisplayID d[16];
+  uint32_t n = 0;
+  CGGetActiveDisplayList(16, d, &n);
+  for (uint32_t i = 0; i < n; i++) if (!CGDisplayIsBuiltin(d[i])) return d[i];
+  return CGMainDisplayID();
+}
+
+static void show_indicator(long long image, int value, int max) {
+  static id<OSDManaging> manager;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    dlopen("/System/Library/PrivateFrameworks/OSD.framework/OSD", RTLD_LAZY);
+    Class<OSDManaging> c = NSClassFromString(@"OSDManager");
+    SEL show = @selector(showImage:onDisplayID:priority:msecUntilFade:filledChiclets:totalChiclets:locked:);
+    if ([(Class)c instancesRespondToSelector:show]) manager = [c sharedManager];
+    if (!manager) NSLog(@"the macOS indicator is not available");
+  });
+  unsigned filled = max > 0 ? (value * SEGMENTS + max / 2) / max : 0;
+  if (value > 0 && !filled) filled = 1;
+  if (image == IMAGE_MUTED) filled = 0;
+  [manager showImage:image onDisplayID:external_display() priority:0x1F4 msecUntilFade:1200
+      filledChiclets:filled totalChiclets:SEGMENTS locked:NO];
+}
+
 // ---- Worker: key presses add up here while the slow DDC transfer is running ----
 
 static dispatch_queue_t worker;
 static NSLock *lock;
 static int pending_volume, pending_brightness, pending_mute;
 
-static void change(IOAVServiceRef av, uint8_t vcp, int delta) {
+// Changes a value by delta, showing the target right away because the write is slow.
+static void change(IOAVServiceRef av, uint8_t vcp, int delta, long long image) {
   int cur, max;
   if (!vcp_get(av, vcp, &cur, &max)) { NSLog(@"no DDC/CI answer for 0x%02X", vcp); return; }
   int v = MAX(0, MIN(max, cur + delta));
+  show_indicator(image, v, max);
   if (v != cur && !vcp_set(av, vcp, v)) NSLog(@"DDC/CI write failed for 0x%02X", vcp);
 }
 
 static void drain(void) {
   [lock lock];
-  int vol = pending_volume, bri = pending_brightness, mute = pending_mute;
+  int vol = pending_volume, bri = pending_brightness, toggle = pending_mute % 2;
   pending_volume = pending_brightness = pending_mute = 0;
   [lock unlock];
-  if (!vol && !bri && !mute) return;
+  if (!vol && !bri && !toggle) return;
 
   IOAVServiceRef av = copy_monitor();
   if (!av) { NSLog(@"no external monitor"); return; }
-  if (bri) change(av, VCP_BRIGHTNESS, bri);
-  if (vol) change(av, VCP_VOLUME, vol);
-  if (mute % 2 || vol > 0) {
-    int cur, max;
-    if (vcp_get(av, VCP_MUTE, &cur, &max)) {
-      int want = (mute % 2 && cur != MUTED) ? MUTED : UNMUTED;
-      if (want != cur && !vcp_set(av, VCP_MUTE, want)) NSLog(@"DDC/CI write failed for 0x%02X", VCP_MUTE);
-    }
+  if (bri) change(av, VCP_BRIGHTNESS, bri, IMAGE_BRIGHTNESS);
+  if (vol || toggle) {
+    int mute = UNMUTED, max, want;
+    BOOL known = vcp_get(av, VCP_MUTE, &mute, &max);
+    if (toggle) want = mute == MUTED ? UNMUTED : MUTED;
+    else want = vol > 0 ? UNMUTED : mute;
+    long long image = want == MUTED ? IMAGE_MUTED : IMAGE_VOLUME;
+    // With no volume change this only shows the current level.
+    change(av, VCP_VOLUME, vol, image);
+    if (!known) NSLog(@"no DDC/CI answer for 0x%02X", VCP_MUTE);
+    else if (want != mute && !vcp_set(av, VCP_MUTE, want)) NSLog(@"DDC/CI write failed for 0x%02X", VCP_MUTE);
   }
   CFRelease(av);
 }
