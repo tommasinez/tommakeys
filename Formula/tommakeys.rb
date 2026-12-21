@@ -1,8 +1,8 @@
 class Tommakeys < Formula
   desc "Control an external monitor with the Mac's volume and brightness keys"
   homepage "https://github.com/tommasinez/tommakeys"
-  url "https://github.com/tommasinez/tommakeys/archive/refs/tags/v1.2.0.tar.gz"
-  sha256 "19dfeda634d1f0fff417a7ac204b1597ec8090d5de43f52af82ea7567baa46b2"
+  url "https://github.com/tommasinez/tommakeys/archive/refs/tags/v1.2.1.tar.gz"
+  sha256 "5a1380389a464e350348be720f99fdfeaa51a9754d5447294d326598de1f4075"
   license "MIT"
 
   depends_on arch: :arm64
