@@ -11,7 +11,7 @@ control an external monitor over DDC/CI. No window, no menu bar icon.
 
 ```bash
 brew tap tommasinez/tommakeys https://github.com/tommasinez/tommakeys
-brew install tommakeys
+brew install tommasinez/tommakeys/tommakeys
 brew services start tommakeys
 ```
 
