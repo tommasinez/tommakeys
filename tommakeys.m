@@ -1,0 +1,274 @@
+// tommakeys: headless agent that sends the Mac's volume, mute and brightness
+// keys to the external monitor over DDC/CI (Apple Silicon).
+//
+// Volume/mute keys are taken over only while the sound output is the monitor;
+// brightness keys only while the pointer is on an external display. In every other
+// case the key goes through to macOS untouched.
+// Shift+Option gives fine steps. Needs the Accessibility permission.
+//
+// Usage:
+//   tommakeys             run the agent
+//   tommakeys --selftest  feed fake key presses to the handler, then restore values
+//   tommakeys --version
+#import <AppKit/AppKit.h>
+#import <ApplicationServices/ApplicationServices.h>
+#import <CoreAudio/CoreAudio.h>
+#import <IOKit/IOKitLib.h>
+
+#define VERSION "1.0.1"
+
+typedef CFTypeRef IOAVServiceRef;
+extern IOAVServiceRef IOAVServiceCreateWithService(CFAllocatorRef, io_service_t);
+extern IOReturn IOAVServiceReadI2C(IOAVServiceRef, uint32_t, uint32_t, void *, uint32_t);
+extern IOReturn IOAVServiceWriteI2C(IOAVServiceRef, uint32_t, uint32_t, void *, uint32_t);
+
+enum { VCP_BRIGHTNESS = 0x10, VCP_VOLUME = 0x62, VCP_MUTE = 0x8D, MUTED = 1, UNMUTED = 2 };
+enum { KEY_VOL_UP = 0, KEY_VOL_DOWN = 1, KEY_BRI_UP = 2, KEY_BRI_DOWN = 3, KEY_MUTE = 7 };
+enum { STEP = 5, FINE_STEP = 1 };
+
+// ---- DDC/CI (only ever used on the worker queue) ----
+
+static IOAVServiceRef copy_monitor(void) {
+  io_iterator_t it;
+  io_service_t s;
+  IOAVServiceRef av = NULL;
+  if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("DCPAVServiceProxy"), &it)) return NULL;
+  while ((s = IOIteratorNext(it))) {
+    CFTypeRef loc = IORegistryEntryCreateCFProperty(s, CFSTR("Location"), NULL, 0);
+    if (!av && loc && CFEqual(loc, CFSTR("External"))) av = IOAVServiceCreateWithService(kCFAllocatorDefault, s);
+    if (loc) CFRelease(loc);
+    IOObjectRelease(s);
+  }
+  IOObjectRelease(it);
+  return av;
+}
+
+static BOOL vcp_get(IOAVServiceRef av, uint8_t vcp, int *cur, int *max) {
+  uint8_t w[4] = {0x82, 0x01, vcp, 0x6E ^ 0x51 ^ 0x82 ^ 0x01 ^ vcp};
+  for (int t = 0; t < 5; t++) {
+    uint8_t r[11] = {0}, sum = 0x50;
+    if (IOAVServiceWriteI2C(av, 0x37, 0x51, w, sizeof w) == 0) {
+      usleep(50000);
+      if (IOAVServiceReadI2C(av, 0x37, 0x51, r, sizeof r) == 0) {
+        for (int i = 0; i < 10; i++) sum ^= r[i];
+        if (sum == r[10] && r[2] == 0x02 && r[3] == 0 && r[4] == vcp) {
+          *max = r[6] << 8 | r[7];
+          *cur = r[8] << 8 | r[9];
+          return YES;
+        }
+      }
+    }
+    usleep(50000);
+  }
+  return NO;
+}
+
+// The monitor sometimes drops a write, so read the value back and retry.
+static BOOL vcp_set(IOAVServiceRef av, uint8_t vcp, int value) {
+  uint8_t hi = value >> 8, lo = value & 0xFF;
+  uint8_t w[6] = {0x84, 0x03, vcp, hi, lo, 0x6E ^ 0x51 ^ 0x84 ^ 0x03 ^ vcp ^ hi ^ lo};
+  for (int t = 0; t < 4; t++) {
+    int cur, max;
+    IOReturn r = IOAVServiceWriteI2C(av, 0x37, 0x51, w, sizeof w);
+    usleep(60000);
+    if (r == 0 && vcp_get(av, vcp, &cur, &max) && cur == value) return YES;
+  }
+  return NO;
+}
+
+// ---- Worker: key presses add up here while the slow DDC transfer is running ----
+
+static dispatch_queue_t worker;
+static NSLock *lock;
+static int pending_volume, pending_brightness, pending_mute;
+
+static void change(IOAVServiceRef av, uint8_t vcp, int delta) {
+  int cur, max;
+  if (!vcp_get(av, vcp, &cur, &max)) { NSLog(@"no DDC/CI answer for 0x%02X", vcp); return; }
+  int v = MAX(0, MIN(max, cur + delta));
+  if (v != cur && !vcp_set(av, vcp, v)) NSLog(@"DDC/CI write failed for 0x%02X", vcp);
+}
+
+static void drain(void) {
+  [lock lock];
+  int vol = pending_volume, bri = pending_brightness, mute = pending_mute;
+  pending_volume = pending_brightness = pending_mute = 0;
+  [lock unlock];
+  if (!vol && !bri && !mute) return;
+
+  IOAVServiceRef av = copy_monitor();
+  if (!av) { NSLog(@"no external monitor"); return; }
+  if (bri) change(av, VCP_BRIGHTNESS, bri);
+  if (vol) change(av, VCP_VOLUME, vol);
+  if (mute % 2 || vol > 0) {
+    int cur, max;
+    if (vcp_get(av, VCP_MUTE, &cur, &max)) {
+      int want = (mute % 2 && cur != MUTED) ? MUTED : UNMUTED;
+      if (want != cur && !vcp_set(av, VCP_MUTE, want)) NSLog(@"DDC/CI write failed for 0x%02X", VCP_MUTE);
+    }
+  }
+  CFRelease(av);
+}
+
+static void enqueue(int *counter, int amount) {
+  [lock lock];
+  *counter += amount;
+  [lock unlock];
+  dispatch_async(worker, ^{ @autoreleasepool { drain(); } });
+}
+
+// ---- Routing ----
+
+static UInt32 transport(AudioObjectID dev) {
+  AudioObjectPropertyAddress a = {kAudioDevicePropertyTransportType, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+  UInt32 t = 0, n = sizeof t;
+  AudioObjectGetPropertyData(dev, &a, 0, NULL, &n, &t);
+  return t;
+}
+
+static BOOL is_monitor_audio(UInt32 t) {
+  return t == kAudioDeviceTransportTypeDisplayPort || t == kAudioDeviceTransportTypeHDMI;
+}
+
+static BOOL sound_goes_to_monitor(void) {
+  AudioObjectPropertyAddress a = {kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+  AudioObjectID dev = 0;
+  UInt32 n = sizeof dev;
+  if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &a, 0, NULL, &n, &dev) || !dev) return NO;
+  UInt32 t = transport(dev);
+  if (t != kAudioDeviceTransportTypeAggregate) return is_monitor_audio(t);
+  // A multi-output device counts if the monitor is one of its members.
+  AudioObjectID sub[16];
+  n = sizeof sub;
+  a.mSelector = kAudioAggregateDevicePropertyActiveSubDeviceList;
+  if (AudioObjectGetPropertyData(dev, &a, 0, NULL, &n, sub)) return NO;
+  for (UInt32 i = 0; i < n / sizeof *sub; i++) if (is_monitor_audio(transport(sub[i]))) return YES;
+  return NO;
+}
+
+static BOOL pointer_on_external_display(void) {
+  CGEventRef e = CGEventCreate(NULL);
+  if (!e) return NO;
+  CGPoint p = CGEventGetLocation(e);
+  CFRelease(e);
+  CGDirectDisplayID d;
+  uint32_t n = 0;
+  return CGGetDisplaysWithPoint(p, 1, &d, &n) == kCGErrorSuccess && n && !CGDisplayIsBuiltin(d);
+}
+
+// Returns YES if the key was meant for the monitor and must not reach macOS.
+static BOOL handle_key(int key, BOOL down, BOOL repeat, BOOL fine) {
+  int step = fine ? FINE_STEP : STEP;
+  switch (key) {
+    case KEY_VOL_UP: case KEY_VOL_DOWN: case KEY_MUTE:
+      if (!sound_goes_to_monitor()) return NO;
+      if (down && key == KEY_MUTE) { if (!repeat) enqueue(&pending_mute, 1); }
+      else if (down) enqueue(&pending_volume, key == KEY_VOL_UP ? step : -step);
+      return YES;
+    case KEY_BRI_UP: case KEY_BRI_DOWN:
+      if (!pointer_on_external_display()) return NO;
+      if (down) enqueue(&pending_brightness, key == KEY_BRI_UP ? step : -step);
+      return YES;
+  }
+  return NO;
+}
+
+static CFMachPortRef tap;
+
+static CGEventRef on_event(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void *ctx) {
+  (void)proxy; (void)ctx;
+  if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
+    if (tap) CGEventTapEnable(tap, true);
+    return event;
+  }
+  @autoreleasepool {
+    CGEventFlags fl = CGEventGetFlags(event);
+    BOOL fine = (fl & kCGEventFlagMaskShift) && (fl & kCGEventFlagMaskAlternate);
+    if (type == kCGEventKeyDown || type == kCGEventKeyUp) {
+      // Some keyboards deliver brightness as plain key codes 144 (up) and 145 (down).
+      int64_t code = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
+      if (code != 144 && code != 145) return event;
+      return handle_key(code == 144 ? KEY_BRI_UP : KEY_BRI_DOWN, type == kCGEventKeyDown, NO, fine) ? NULL : event;
+    }
+    NSEvent *e = [NSEvent eventWithCGEvent:event];
+    if (e.type != NSEventTypeSystemDefined || e.subtype != 8) return event;
+    int key = (e.data1 >> 16) & 0xFFFF, state = (e.data1 >> 8) & 0xFF;
+    return handle_key(key, state == 0x0A, e.data1 & 1, fine) ? NULL : event;
+  }
+}
+
+// ---- Self test ----
+
+static BOOL press(int key) {
+  BOOL taken = NO;
+  for (int state = 0x0A; state <= 0x0B; state++) {
+    NSEvent *e = [NSEvent otherEventWithType:NSEventTypeSystemDefined location:NSZeroPoint modifierFlags:0 timestamp:0
+                                windowNumber:0 context:nil subtype:8 data1:(key << 16) | (state << 8) data2:-1];
+    taken = on_event(NULL, (CGEventType)NSEventTypeSystemDefined, e.CGEvent, NULL) == NULL;
+  }
+  return taken;
+}
+
+static int selftest(void) {
+  __block int v0 = -1, b0 = -1, m0 = -1, max;
+  __block BOOL restored = NO;
+  dispatch_sync(worker, ^{
+    IOAVServiceRef av = copy_monitor();
+    if (!av) return;
+    vcp_get(av, VCP_VOLUME, &v0, &max); vcp_get(av, VCP_BRIGHTNESS, &b0, &max); vcp_get(av, VCP_MUTE, &m0, &max);
+    CFRelease(av);
+  });
+  if (v0 < 0 || b0 < 0 || m0 < 0) { printf("monitor not readable over DDC/CI\n"); return 1; }
+  printf("start: volume=%d mute=%d brightness=%d\n", v0, m0, b0);
+  printf("sound output is the monitor: %s, pointer on external display: %s\n",
+         sound_goes_to_monitor() ? "yes" : "no", pointer_on_external_display() ? "yes" : "no");
+  const struct { const char *name; int key; } keys[] = {
+    {"volume up", KEY_VOL_UP}, {"volume down", KEY_VOL_DOWN}, {"mute", KEY_MUTE},
+    {"brightness down", KEY_BRI_DOWN}, {"brightness up", KEY_BRI_UP}};
+  for (size_t i = 0; i < sizeof keys / sizeof *keys; i++) {
+    const char *name = keys[i].name;
+    BOOL taken = press(keys[i].key);
+    dispatch_sync(worker, ^{
+      IOAVServiceRef av = copy_monitor();
+      int v = -1, m = -1, b = -1, mx;
+      if (av) { vcp_get(av, VCP_VOLUME, &v, &mx); vcp_get(av, VCP_MUTE, &m, &mx); vcp_get(av, VCP_BRIGHTNESS, &b, &mx); CFRelease(av); }
+      printf("%-16s %-12s volume=%d mute=%d brightness=%d\n", name, taken ? "to monitor" : "to macOS", v, m, b);
+    });
+  }
+  dispatch_sync(worker, ^{
+    IOAVServiceRef av = copy_monitor();
+    if (!av) return;
+    vcp_set(av, VCP_VOLUME, v0); vcp_set(av, VCP_BRIGHTNESS, b0); vcp_set(av, VCP_MUTE, m0);
+    int v = -1, m = -1, b = -1, mx;
+    vcp_get(av, VCP_VOLUME, &v, &mx); vcp_get(av, VCP_MUTE, &m, &mx); vcp_get(av, VCP_BRIGHTNESS, &b, &mx);
+    restored = v == v0 && m == m0 && b == b0;
+    printf("restored: volume=%d mute=%d brightness=%d\n", v, m, b);
+    CFRelease(av);
+  });
+  if (!restored) printf("the original values were NOT restored\n");
+  return !restored;
+}
+
+int main(int argc, char **argv) {
+  @autoreleasepool {
+    lock = [NSLock new];
+    worker = dispatch_queue_create("tommakeys.ddc", DISPATCH_QUEUE_SERIAL);
+    if (argc == 2 && !strcmp(argv[1], "--selftest")) return selftest();
+    if (argc == 2 && !strcmp(argv[1], "--version")) { printf("tommakeys %s\n", VERSION); return 0; }
+    if (argc > 1) { fprintf(stderr, "usage: tommakeys [--selftest | --version]\n"); return 2; }
+
+    NSDictionary *ask = @{(__bridge id)kAXTrustedCheckOptionPrompt: @YES};
+    if (!AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)ask)) {
+      NSLog(@"waiting for the Accessibility permission");
+      while (!AXIsProcessTrusted()) sleep(2);
+    }
+    CGEventMask mask = CGEventMaskBit(NSEventTypeSystemDefined) | CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventKeyUp);
+    tap = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault, mask, on_event, NULL);
+    if (!tap) { NSLog(@"cannot create the event tap"); return 1; }
+    CFRunLoopSourceRef src = CFMachPortCreateRunLoopSource(NULL, tap, 0);
+    CFRunLoopAddSource(CFRunLoopGetMain(), src, kCFRunLoopCommonModes);
+    NSLog(@"tommakeys running");
+    CFRunLoopRun();
+  }
+  return 0;
+}
