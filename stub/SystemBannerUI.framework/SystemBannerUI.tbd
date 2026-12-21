@@ -1,0 +1,24 @@
+--- !tapi-tbd
+tbd-version: 4
+targets: [ arm64-macos, arm64e-macos ]
+install-name: '/System/Library/PrivateFrameworks/SystemBannerUI.framework/Versions/A/SystemBannerUI'
+exports:
+  - targets: [ arm64-macos, arm64e-macos ]
+    symbols:
+      - '_$s14SystemBannerUI017DisplayBrightnessaB7ContentVMa'
+      - '_$s14SystemBannerUI06VolumeaB7ContentVMa'
+      - '_$s14SystemBannerUI0aB16PresentationHostMp'
+      - '_$s14SystemBannerUI0aB16PresentationHostP019presenterDidDismissaB0_13transitioningyAA0aB9PresenterC_SbtFTq'
+      - '_$s14SystemBannerUI0aB16PresentationHostP9presenter_14stayVisibleForyAA0aB9PresenterC_SayAA0aB15KeepAliveReasonOGtFTq'
+      - '_$s14SystemBannerUI0aB7ContentMp'
+      - '_$s14SystemBannerUI0aB7ContentPA2A017DisplayBrightnessabD0VRszrlE07displayF00G4Name5value5range9isEnabled8duration06targetE2ID14onValueChangedAESSSg_SdSNySdGSbSdSgs6UInt32VSgySd_SdtcSgtFZ'
+      - '_$s14SystemBannerUI0aB7ContentPA2A06VolumeabD0VRszrlE6volume5value5range11deviceImage11displayName27displaysDetailedInformation8duration9isEnabled14onValueChanged0s7EditingU0AESd_SNySdG05SwiftC00J0VSgSSSgSbSdSgSbySd_SdtcSgySbcSgtFZ'
+      - '_$s14SystemBannerUI0aB9PresenterC04makeB4View3forQrSi_tFQOMQ'
+      - '_$s14SystemBannerUI0aB9PresenterC04makeB4View3forQrSi_tFTj'
+      - '_$s14SystemBannerUI0aB9PresenterC16presentationHostAA0ab12PresentationF0_pSgvsTj'
+      - '_$s14SystemBannerUI0aB9PresenterC7dismiss8animated10completionS2b_yyctFTj'
+      - '_$s14SystemBannerUI0aB9PresenterC7presentySbxAA0aB7ContentRzlFTj'
+      - '_$s14SystemBannerUI0aB9PresenterCACycfc'
+      - '_$s14SystemBannerUI0aB9PresenterCMa'
+      - '_$s14SystemBannerUI0aB9PresenterCMn'
+...

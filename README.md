@@ -6,7 +6,8 @@ control an external monitor over DDC/CI. No window, no menu bar icon.
 - Volume and mute go to the monitor only while it is the sound output.
 - Brightness goes to the monitor only while the pointer is on it.
 - Each press moves by one of 16 segments, like macOS; hold Shift+Option for a quarter of a segment.
-- The macOS on-screen indicator shows the new level.
+- On macOS 27 the system's own popup shows the new level, and you can drag its bar with the mouse.
+  On other versions the classic macOS indicator appears instead.
 
 ## Install
 

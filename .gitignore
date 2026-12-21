@@ -1,2 +1,4 @@
 /tommakeys
+*.o
+.build/
 .DS_Store

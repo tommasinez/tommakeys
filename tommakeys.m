@@ -17,8 +17,9 @@
 #import <IOKit/IOKitLib.h>
 #import <dlfcn.h>
 #import <mach-o/dyld.h>
+#import <stdatomic.h>
 
-#define VERSION "1.2.1"
+#define VERSION "1.3.0"
 
 typedef CFTypeRef IOAVServiceRef;
 extern IOAVServiceRef IOAVServiceCreateWithService(CFAllocatorRef, io_service_t);
@@ -84,7 +85,12 @@ static BOOL vcp_set(IOAVServiceRef av, uint8_t vcp, int value) {
   return NO;
 }
 
-// ---- macOS on-screen indicator (private OSD.framework, drawn by the system) ----
+// ---- macOS on-screen indicator, drawn by the system ----
+//
+// The macOS 27 popup (Banner.swift) if available, otherwise the classic one (OSD.framework).
+
+extern bool banner_show(int kind, double level, uint32_t display);
+extern void banner_on_slide(void (*callback)(int kind, double level));
 
 enum { IMAGE_BRIGHTNESS = 1, IMAGE_VOLUME = 3, IMAGE_MUTED = 4 };
 
@@ -102,7 +108,7 @@ static CGDirectDisplayID external_display(void) {
   return CGMainDisplayID();
 }
 
-static void show_indicator(long long image, int value, int max) {
+static void show_classic(int image, int value, int max) {
   static id<OSDManaging> manager;
   static dispatch_once_t once;
   dispatch_once(&once, ^{
@@ -117,6 +123,13 @@ static void show_indicator(long long image, int value, int max) {
   if (image == IMAGE_MUTED) filled = 0;
   [manager showImage:image onDisplayID:external_display() priority:0x1F4 msecUntilFade:1200
       filledChiclets:filled totalChiclets:SEGMENTS locked:NO];
+}
+
+static void show_indicator(int image, int value, int max) {
+  dispatch_async(dispatch_get_main_queue(), ^{
+    double level = image == IMAGE_MUTED || max <= 0 ? 0 : (double)value / max;
+    if (!banner_show(image, level, external_display())) show_classic(image, value, max);
+  });
 }
 
 // ---- Worker: one job per key press, in order, so holding a key passes every step ----
@@ -190,13 +203,32 @@ static void press_key(int key, int step) {
   write_level(&mute, m);
 }
 
+static void settle_later(void) {
+  unsigned long mine = ++presses;
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, SETTLE_MS * NSEC_PER_MSEC), worker, ^{
+    @autoreleasepool { if (mine == presses) settle(); }
+  });
+}
+
 static void enqueue(int key, int step) {
+  dispatch_async(worker, ^{ @autoreleasepool { press_key(key, step); settle_later(); } });
+}
+
+// The popup's bar was dragged. Moves come faster than the monitor accepts them, so each
+// kind keeps only the latest level (main thread writes it, the worker takes it).
+static _Atomic double slid_brightness = -1, slid_volume = -1;
+
+static void on_slide(int kind, double level) {
+  BOOL bri = kind == IMAGE_BRIGHTNESS;
+  _Atomic double *latest = bri ? &slid_brightness : &slid_volume;
+  if (atomic_exchange(latest, level) >= 0) return;  // a job is already waiting to take it
   dispatch_async(worker, ^{ @autoreleasepool {
-    press_key(key, step);
-    unsigned long mine = ++presses;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, SETTLE_MS * NSEC_PER_MSEC), worker, ^{
-      @autoreleasepool { if (mine == presses) settle(); }
-    });
+    double want = atomic_exchange(latest, -1);
+    Level *l = bri ? &brightness : &volume;
+    if (want < 0 || !load_level(l)) return;
+    write_level(l, (int)lround(want * l->max));
+    if (!bri && want > 0 && load_level(&mute)) write_level(&mute, UNMUTED);
+    settle_later();
   } });
 }
 
@@ -348,21 +380,32 @@ static void wait_for_permission(char **argv) {
   exit(1);
 }
 
+static void run_tap(void) {
+  CGEventMask mask = CGEventMaskBit(NSEventTypeSystemDefined) | CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventKeyUp);
+  tap = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault, mask, on_event, NULL);
+  if (!tap) { NSLog(@"cannot create the event tap"); exit(1); }
+  CFRunLoopAddSource(CFRunLoopGetCurrent(), CFMachPortCreateRunLoopSource(NULL, tap, 0), kCFRunLoopCommonModes);
+  NSLog(@"tommakeys running");
+  CFRunLoopRun();
+}
+
 int main(int argc, char **argv) {
   @autoreleasepool {
     worker = dispatch_queue_create("tommakeys.ddc", DISPATCH_QUEUE_SERIAL);
-    if (argc == 2 && !strcmp(argv[1], "--selftest")) return selftest();
+    BOOL test = argc == 2 && !strcmp(argv[1], "--selftest");
     if (argc == 2 && !strcmp(argv[1], "--version")) { printf("tommakeys %s\n", VERSION); return 0; }
-    if (argc > 1) { fprintf(stderr, "usage: tommakeys [--selftest | --version]\n"); return 2; }
+    if (argc > 1 && !test) { fprintf(stderr, "usage: tommakeys [--selftest | --version]\n"); return 2; }
 
-    wait_for_permission(argv);
-    CGEventMask mask = CGEventMaskBit(NSEventTypeSystemDefined) | CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventKeyUp);
-    tap = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault, mask, on_event, NULL);
-    if (!tap) { NSLog(@"cannot create the event tap"); return 1; }
-    CFRunLoopSourceRef src = CFMachPortCreateRunLoopSource(NULL, tap, 0);
-    CFRunLoopAddSource(CFRunLoopGetMain(), src, kCFRunLoopCommonModes);
-    NSLog(@"tommakeys running");
-    CFRunLoopRun();
+    if (!test) wait_for_permission(argv);
+    [[NSApplication sharedApplication] setActivationPolicy:NSApplicationActivationPolicyAccessory];
+    banner_on_slide(on_slide);
+    if (test) {
+      dispatch_async(dispatch_get_global_queue(0, 0), ^{ exit(selftest()); });
+      [NSApp run];
+    }
+    // The popup lives on the main thread; the tap gets its own so typing never waits for drawing.
+    [NSThread detachNewThreadWithBlock:^{ run_tap(); }];
+    [NSApp run];
   }
   return 0;
 }

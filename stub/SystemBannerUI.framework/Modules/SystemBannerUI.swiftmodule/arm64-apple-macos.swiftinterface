@@ -1,0 +1,32 @@
+// swift-interface-format-version: 1.0
+// swift-module-flags: -target arm64-apple-macos14.0 -enable-library-evolution -swift-version 5 -module-name SystemBannerUI
+// Hand-written subset of macOS 27's private SystemBannerUI, matching the symbols it exports.
+import Swift
+import SwiftUI
+public protocol SystemBannerContent {
+}
+public struct DisplayBrightnessSystemBannerContent : SystemBannerUI.SystemBannerContent {
+}
+public struct VolumeSystemBannerContent : SystemBannerUI.SystemBannerContent {
+}
+extension SystemBannerUI.SystemBannerContent where Self == SystemBannerUI.DisplayBrightnessSystemBannerContent {
+  public static func displayBrightness(displayName: Swift.String?, value: Swift.Double, range: Swift.ClosedRange<Swift.Double>, isEnabled: Swift.Bool, duration: Swift.Double?, targetDisplayID: Swift.UInt32?, onValueChanged: ((Swift.Double, Swift.Double) -> Swift.Void)?) -> SystemBannerUI.DisplayBrightnessSystemBannerContent
+}
+extension SystemBannerUI.SystemBannerContent where Self == SystemBannerUI.VolumeSystemBannerContent {
+  public static func volume(value: Swift.Double, range: Swift.ClosedRange<Swift.Double>, deviceImage: SwiftUI.Image?, displayName: Swift.String?, displaysDetailedInformation: Swift.Bool, duration: Swift.Double?, isEnabled: Swift.Bool, onValueChanged: ((Swift.Double, Swift.Double) -> Swift.Void)?, onEditingChanged: ((Swift.Bool) -> Swift.Void)?) -> SystemBannerUI.VolumeSystemBannerContent
+  public static func mute(value: Swift.Double, range: Swift.ClosedRange<Swift.Double>, deviceImage: SwiftUI.Image?, displayName: Swift.String?, displaysDetailedInformation: Swift.Bool, duration: Swift.Double?, isEnabled: Swift.Bool, onValueChanged: ((Swift.Double, Swift.Double) -> Swift.Void)?) -> SystemBannerUI.VolumeSystemBannerContent
+}
+public enum SystemBannerKeepAliveReason {
+}
+public protocol SystemBannerPresentationHost : AnyObject {
+  func presenter(_ presenter: SystemBannerUI.SystemBannerPresenter, stayVisibleFor reasons: [SystemBannerUI.SystemBannerKeepAliveReason])
+  func presenterDidDismissSystemBanner(_ presenter: SystemBannerUI.SystemBannerPresenter, transitioning: Swift.Bool)
+}
+open class SystemBannerPresenter {
+  public init()
+  open var presentationHost: (any SystemBannerUI.SystemBannerPresentationHost)? { get set }
+  open func present<A>(_ content: A) -> Swift.Bool where A : SystemBannerUI.SystemBannerContent
+  open func dismiss(animated: Swift.Bool, completion: @escaping () -> Swift.Void) -> Swift.Bool
+  open func makeBannerView(for: Swift.Int) -> some SwiftUI.View
+  deinit
+}
