@@ -4,7 +4,8 @@
 // Volume/mute keys are taken over only while the sound output is the monitor;
 // brightness keys only while the pointer is on an external display. In every other
 // case the key goes through to macOS untouched.
-// Shift+Option gives fine steps. Needs the Accessibility permission.
+// Like macOS, a press moves by 1/16 of the range, or 1/64 with Shift+Option.
+// Needs the Accessibility permission.
 //
 // Usage:
 //   tommakeys             run the agent
@@ -15,8 +16,9 @@
 #import <CoreAudio/CoreAudio.h>
 #import <IOKit/IOKitLib.h>
 #import <dlfcn.h>
+#import <mach-o/dyld.h>
 
-#define VERSION "1.1.0"
+#define VERSION "1.2.0"
 
 typedef CFTypeRef IOAVServiceRef;
 extern IOAVServiceRef IOAVServiceCreateWithService(CFAllocatorRef, io_service_t);
@@ -25,7 +27,8 @@ extern IOReturn IOAVServiceWriteI2C(IOAVServiceRef, uint32_t, uint32_t, void *, 
 
 enum { VCP_BRIGHTNESS = 0x10, VCP_VOLUME = 0x62, VCP_MUTE = 0x8D, MUTED = 1, UNMUTED = 2 };
 enum { KEY_VOL_UP = 0, KEY_VOL_DOWN = 1, KEY_BRI_UP = 2, KEY_BRI_DOWN = 3, KEY_MUTE = 7 };
-enum { STEP = 5, FINE_STEP = 1 };
+// Levels are counted in quarters of a segment: 16 segments, 64 quarters.
+enum { SEGMENTS = 16, QUARTERS = 64, STEP = 4, FINE_STEP = 1 };
 
 // ---- DDC/CI (only ever used on the worker queue) ----
 
@@ -79,7 +82,7 @@ static BOOL vcp_set(IOAVServiceRef av, uint8_t vcp, int value) {
 
 // ---- macOS on-screen indicator (private OSD.framework, drawn by the system) ----
 
-enum { IMAGE_BRIGHTNESS = 1, IMAGE_VOLUME = 3, IMAGE_MUTED = 4, SEGMENTS = 16 };
+enum { IMAGE_BRIGHTNESS = 1, IMAGE_VOLUME = 3, IMAGE_MUTED = 4 };
 
 @protocol OSDManaging
 + (id)sharedManager;
@@ -118,11 +121,22 @@ static dispatch_queue_t worker;
 static NSLock *lock;
 static int pending_volume, pending_brightness, pending_mute;
 
-// Changes a value by delta, showing the target right away because the write is slow.
+// Moves a value by delta quarters. Whole steps land on segment boundaries, so a value
+// set elsewhere (e.g. 50 -> 56 -> 62) lines up with the 16 segments.
+static int moved(int cur, int max, int delta) {
+  if (max <= 0) return cur;
+  int q = (cur * QUARTERS + max / 2) / max;
+  if (delta % STEP == 0 && delta > 0) q = q / STEP * STEP;
+  if (delta % STEP == 0 && delta < 0) q = (q + STEP - 1) / STEP * STEP;
+  if (delta) q = MAX(0, MIN(QUARTERS, q + delta));
+  return delta ? (q * max + QUARTERS / 2) / QUARTERS : cur;
+}
+
+// Changes a value by delta quarters, showing the target right away because the write is slow.
 static void change(IOAVServiceRef av, uint8_t vcp, int delta, long long image) {
   int cur, max;
   if (!vcp_get(av, vcp, &cur, &max)) { NSLog(@"no DDC/CI answer for 0x%02X", vcp); return; }
-  int v = MAX(0, MIN(max, cur + delta));
+  int v = moved(cur, max, delta);
   show_indicator(image, v, max);
   if (v != cur && !vcp_set(av, vcp, v)) NSLog(@"DDC/CI write failed for 0x%02X", vcp);
 }
@@ -290,6 +304,22 @@ static int selftest(void) {
   return !restored;
 }
 
+// A running process keeps seeing the old answer after the user grants the permission,
+// so start over in place (same pid) until macOS says yes. Only the first run asks.
+static void wait_for_permission(char **argv) {
+  BOOL first = !getenv("TOMMAKEYS_WAITING");
+  NSDictionary *ask = @{(__bridge id)kAXTrustedCheckOptionPrompt: @(first)};
+  if (AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)ask)) return;
+  if (first) NSLog(@"waiting for the Accessibility permission");
+  setenv("TOMMAKEYS_WAITING", "1", 1);
+  sleep(3);
+  char path[4096];
+  uint32_t size = sizeof path;
+  if (_NSGetExecutablePath(path, &size) == 0) execv(path, argv);
+  NSLog(@"cannot restart: %s", strerror(errno));
+  exit(1);
+}
+
 int main(int argc, char **argv) {
   @autoreleasepool {
     lock = [NSLock new];
@@ -298,11 +328,7 @@ int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--version")) { printf("tommakeys %s\n", VERSION); return 0; }
     if (argc > 1) { fprintf(stderr, "usage: tommakeys [--selftest | --version]\n"); return 2; }
 
-    NSDictionary *ask = @{(__bridge id)kAXTrustedCheckOptionPrompt: @YES};
-    if (!AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)ask)) {
-      NSLog(@"waiting for the Accessibility permission");
-      while (!AXIsProcessTrusted()) sleep(2);
-    }
+    wait_for_permission(argv);
     CGEventMask mask = CGEventMaskBit(NSEventTypeSystemDefined) | CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventKeyUp);
     tap = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault, mask, on_event, NULL);
     if (!tap) { NSLog(@"cannot create the event tap"); return 1; }

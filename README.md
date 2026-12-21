@@ -5,7 +5,7 @@ control an external monitor over DDC/CI. No window, no menu bar icon.
 
 - Volume and mute go to the monitor only while it is the sound output.
 - Brightness goes to the monitor only while the pointer is on it.
-- Each press changes the value by 5; hold Shift+Option for steps of 1.
+- Each press moves by one of 16 segments, like macOS; hold Shift+Option for a quarter of a segment.
 - The macOS on-screen indicator shows the new level.
 
 ## Install
